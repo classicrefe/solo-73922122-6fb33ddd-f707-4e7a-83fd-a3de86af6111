@@ -19,6 +19,10 @@ from .schemas import (
     DomainError,
     HealthOut,
     PlanOut,
+    RecoveryCancelOut,
+    RecoveryIn,
+    RecoveryOut,
+    RescanIn,
 )
 
 DB_PATH = os.environ.get("DATABASE_PATH", db.DEFAULT_DB_PATH)
@@ -36,13 +40,12 @@ def create_app(db_path: str | None = None) -> FastAPI:
         title="转运区换签服务",
         version="1.0.0",
         description=(
-            "转运区漏扫行李的整车换签接口。\n\n"
-            "录入 → 登记发车 → 算单 → 确认 四步。\n\n"
-            "**算单**会对每一种可能的实际装车方式穷举，按每种标签方案下错送最多的装法计分，"
-            "选出最坏错送件数最少、平手时换签最少且字典序最小的方案。"
-            "算单后仍可登记发车；发车使用现场所见标签核对，对不上退回。"
-            "**确认**时以入账前的标签和发车记录重新核对：方案仍可行且最优才整单换签，"
-            "否则整单退回且所有标签保持原样。"
+            "转运区漏扫行李的整车换签与追回接口。\n\n"
+            "录入 → 登记发车 → 算单 → 确认 四步；地勤发现漏扫件需要追回时，"
+            "可另行走 **追回** 流程：指定待追回行李后，服务在满足实装件数、"
+            "原候选车和补扫记录的完整装法中计算候选车，拦下尚未发车的候选车；"
+            "补扫提交整份已核实的行李—车号配对表，凑不出完整装法则整份退回，"
+            "沿用原表和拦车范围；已发车候选车按实发线路追查。"
         ),
         lifespan=lifespan,
     )
@@ -115,6 +118,47 @@ def create_app(db_path: str | None = None) -> FastAPI:
     )
     def confirm_plan(batch_id: str, payload: ConfirmIn) -> dict:
         return db.confirm_plan(app.state.db_path, batch_id, payload)
+
+    @app.post(
+        "/batches/{batch_id}/recoveries",
+        response_model=RecoveryOut,
+        status_code=201,
+        tags=["追回"],
+        summary="指定一件待追回的漏扫行李并拦下候选车",
+    )
+    def start_recovery(batch_id: str, payload: RecoveryIn) -> dict:
+        return db.start_recovery(app.state.db_path, batch_id, payload.bag_id)
+
+    @app.get(
+        "/batches/{batch_id}/recoveries",
+        response_model=RecoveryOut,
+        tags=["追回"],
+        summary="查询追回结果：拦车名单与已发车候选车的实发线路",
+    )
+    def get_recovery(batch_id: str) -> dict:
+        return db.get_recovery(app.state.db_path, batch_id)
+
+    @app.post(
+        "/batches/{batch_id}/recoveries/cancel",
+        response_model=RecoveryCancelOut,
+        tags=["追回"],
+        summary="取消拦车",
+    )
+    def cancel_recovery(batch_id: str) -> dict:
+        return db.cancel_recovery(app.state.db_path, batch_id)
+
+    @app.post(
+        "/batches/{batch_id}/rescans",
+        response_model=RecoveryOut,
+        tags=["追回"],
+        summary="提交整份补扫配对表（可更正前一份）",
+    )
+    def submit_rescan(batch_id: str, payload: RescanIn) -> dict:
+        pairs = [
+            {"bag_id": pair.bag_id, "cart_id": pair.cart_id}
+            for pair in payload.pairs
+        ]
+        return db.submit_rescan(app.state.db_path, batch_id, pairs)
 
     return app
 

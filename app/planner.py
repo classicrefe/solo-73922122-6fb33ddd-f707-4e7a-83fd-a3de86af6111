@@ -81,6 +81,24 @@ class Plan:
     label_scheme_count: int
 
 
+@dataclass(frozen=True)
+class RecoveryAnalysis:
+    """Result of a baggage-recovery request.
+
+    ``pins`` maps bag index to the cart index fixed by the accepted rescan.
+    ``loadings`` holds every complete loading that simultaneously respects the
+    reported loaded counts, the original candidate carts and those pins.
+    ``candidate_cart_indexes`` lists the carts that carry the target bag in at
+    least one of those loadings.
+    """
+
+    target_bag_index: int
+    pins: tuple[tuple[int, int], ...]
+    loadings: tuple[Loading, ...]
+    feasible_loading_count: int
+    candidate_cart_indexes: tuple[int, ...]
+
+
 class YardModel:
     """Immutable view of one transfer batch plus all derived possibilities."""
 
@@ -153,10 +171,25 @@ class YardModel:
     def loadings(self) -> tuple[Loading, ...]:
         return self._loadings
 
-    def _enumerate_loadings(self) -> tuple[Loading, ...]:
+    def _enumerate_loadings(
+        self, pins: dict[int, int] | None = None
+    ) -> tuple[Loading, ...]:
+        """Enumerate every count-matching bag-to-cart assignment.
+
+        ``pins`` optionally fixes ``bag_index -> cart_index`` (the verified
+        rescan pairings).  A pinned bag has no other option and pins are
+        validated by the caller before being handed here.
+        """
+
+        pins = pins or {}
         cart_count = len(self.carts)
         line_count = len(self.lines)
         remaining = [cart.loaded_count for cart in self.carts]
+        # Pre-consume the pinned slots so the free bags fill what is left.
+        for bag_index, cart_index in pins.items():
+            if remaining[cart_index] <= 0:
+                return ()
+            remaining[cart_index] -= 1
         assignment = [0] * len(self.bags)
         loadings: list[Loading] = []
 
@@ -173,6 +206,11 @@ class YardModel:
                     )
                 )
                 return
+            if bag_index in pins:
+                cart_index = pins[bag_index]
+                assignment[bag_index] = cart_index
+                visit(bag_index + 1)
+                return
             for cart_index in self._options[bag_index]:
                 if remaining[cart_index] > 0:
                     remaining[cart_index] -= 1
@@ -182,6 +220,69 @@ class YardModel:
 
         visit(0)
         return tuple(loadings)
+
+    # --------------------------------------------------------------- recovery
+
+    def analyze_recovery(
+        self,
+        target_bag_id: str,
+        rescan_pairs: dict[str, str] | None = None,
+    ) -> RecoveryAnalysis:
+        """Find the carts that may carry ``target_bag_id`` after a rescan.
+
+        Only complete loadings are considered: each cart must end with exactly
+        its reported ``loaded_count``, every bag must stay on one of its
+        originally possible carts, and every verified rescan pair is honored.
+        The candidate carts are precisely the carts carrying the target bag in
+        at least one such complete loading.  Raises ``PlanningError`` with code
+        ``rescan_infeasible`` when no complete loading exists.
+        """
+
+        if target_bag_id not in self.bag_index:
+            raise PlanningError(
+                f"unknown bag {target_bag_id!r}", "unknown_bag"
+            )
+
+        pins: dict[int, int] = {}
+        for bag_id, cart_id in (rescan_pairs or {}).items():
+            if bag_id not in self.bag_index:
+                raise PlanningError(
+                    f"rescan lists unknown bag {bag_id!r}", "unknown_bag"
+                )
+            if cart_id not in self.cart_index:
+                raise PlanningError(
+                    f"rescan lists unknown cart {cart_id!r}", "unknown_cart"
+                )
+            bag_index = self.bag_index[bag_id]
+            cart_index = self.cart_index[cart_id]
+            if cart_index not in self._options[bag_index]:
+                raise PlanningError(
+                    f"rescan puts bag {bag_id!r} on cart {cart_id!r}, which is "
+                    "not among its originally recorded candidate carts",
+                    "rescan_pair_not_possible",
+                )
+            pins[bag_index] = cart_index
+
+        loadings = self._enumerate_loadings(pins)
+        if not loadings:
+            raise PlanningError(
+                "the rescan pairings cannot be completed into a loading that "
+                "matches every reported loaded count using the bags' original "
+                "candidate carts",
+                "rescan_infeasible",
+            )
+
+        target_index = self.bag_index[target_bag_id]
+        candidates = sorted(
+            {loading.assignment[target_index] for loading in loadings}
+        )
+        return RecoveryAnalysis(
+            target_bag_index=target_index,
+            pins=tuple(sorted(pins.items())),
+            loadings=loadings,
+            feasible_loading_count=len(loadings),
+            candidate_cart_indexes=tuple(candidates),
+        )
 
     def loading_for_assignment(self, assignment: Sequence[int]) -> Loading | None:
         return self._loading_by_assignment.get(tuple(assignment))

@@ -53,6 +53,70 @@ SQLite 保存每批转运记录，并对「可能装法」做最坏情况分析�
 
 所有失败都发生在写标签之前，退回时各车标签照旧。
 
+## 漏扫行李追回（拦车与补扫）
+
+地勤发现某件漏扫行李需要追回时，可在批次上发起一笔追回。追回与换签流程相互独立，
+可并行存在。
+
+### 规则
+
+- **候选车**：只在同时满足三项约束的「完整装法」里出现的车才算候选——
+  各车实装件数吻合、每件行李仍放在原录入的候选车上、已接受的补扫配对全部满足。
+  候选车即至少在一种这样的完整装法中载有该件的车。
+- **拦车**：发起追回时，候选车中尚未发车的立即拦下；已经发车的候选车拦不住，
+  改按其发车时锁定的标签（实发线路）追查。
+- **补扫**：一次提交**整份**已核实的行李号—车号配对表，覆盖批次全部行李；
+  新表接受后更正（取代）前一份，并同步重算候选车与拦车名单：放行已被排除的车，
+  已先发走的候选车按实发线路追查。
+- **补扫退回**：凑不出满足上述三项约束的完整装法时，整份补扫退回
+  （`409 rescan_infeasible`，表不完整时为 `rescan_incomplete`），只留一条退回记录，
+  **沿用原表和原拦车范围**，任何标签与拦车状态都不变。
+- **补扫期间发车**：推算只在提交时进行；当前未被拦的车随时可登记发车。
+  被拦车调用发车接口会被拦下（`409 cart_held`）。
+- **取消**：可随时取消拦车，放行全部在拦车辆；取消后可重新发起追回。
+- **重启**：补扫表、候选车与拦车要求都落在 SQLite，进程重启后继续生效。
+
+### 接口
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/batches/{id}/recoveries` | 指定待追回行李，发起追回并拦下候选车 |
+| GET | `/batches/{id}/recoveries` | 查询追回结果：拦车名单、候选车、已发车候选车实发线路 |
+| POST | `/batches/{id}/recoveries/cancel` | 取消拦车并放行 |
+| POST | `/batches/{id}/rescans` | 提交整份补扫配对表（可更正前一份） |
+
+`GET .../recoveries` 的 `candidate_carts` 逐车给出 `held`（是否在拦）与
+`actual_line`（已发车候选车的实发线路，未发车为 `null`）；
+`last_rejected_rescan` 记录最近一次退回原因，`rescan_versions` 列出全部补扫版本
+（含 `rejected` / `superseded` / `active`）。
+
+### 追回试单示例
+
+```bash
+BASE=http://localhost:8000
+
+# 发起追回：拦下尚未发车的候选车
+curl -s -X POST $BASE/batches/<batch_id>/recoveries \
+  -H 'content-type: application/json' -d '{"bag_id": "t"}'
+
+# 补扫：整份行李—车号配对表
+curl -s -X POST $BASE/batches/<batch_id>/rescans \
+  -H 'content-type: application/json' -d '{
+    "pairs": [
+      {"bag_id": "t", "cart_id": "A"},
+      {"bag_id": "x", "cart_id": "A"},
+      {"bag_id": "y", "cart_id": "B"},
+      {"bag_id": "z", "cart_id": "C"}
+    ]
+  }'
+
+# 查询追回结果（拦车名单 + 已发车候选车实发线路）
+curl -s $BASE/batches/<batch_id>/recoveries
+
+# 取消拦车
+curl -s -X POST $BASE/batches/<batch_id>/recoveries/cancel
+```
+
 ## 运行
 
 ```bash
@@ -112,8 +176,9 @@ curl -s -X POST $BASE/batches/<batch_id>/confirm \
 
 ## 代码结构
 
-- `app/planner.py` —— 纯逻辑：枚举装法、按最坏情况计分、枚举合法标签、选最优方案。
-- `app/db.py` —— SQLite 存储与「录入 / 发车 / 算单 / 确认」事务。
+- `app/planner.py` —— 纯逻辑：枚举装法、按最坏情况计分、枚举合法标签、选最优方案；
+  追回候选车分析（带补扫钉住约束的完整装法枚举）。
+- `app/db.py` —— SQLite 存储与「录入 / 发车 / 算单 / 确认 / 追回 / 补扫 / 取消」事务。
 - `app/schemas.py` —— Pydantic 入参出参。
 - `app/main.py` —— FastAPI 应用与路由。
-- `tests/` —— 规划器单测（含独立暴力对照）、接口流程测试。
+- `tests/` —— 规划器单测（含独立暴力对照）、接口流程测试、追回规划器与接口测试。

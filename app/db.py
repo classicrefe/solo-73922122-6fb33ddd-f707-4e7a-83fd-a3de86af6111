@@ -76,8 +76,34 @@ CREATE TABLE IF NOT EXISTS plans (
     applied_at    TEXT
 );
 
+CREATE TABLE IF NOT EXISTS recoveries (
+    recovery_id        TEXT PRIMARY KEY,
+    batch_id           TEXT NOT NULL REFERENCES batches(batch_id) ON DELETE CASCADE,
+    target_bag_id      TEXT NOT NULL,
+    status             TEXT NOT NULL,
+    created_at         TEXT NOT NULL,
+    canceled_at        TEXT,
+    candidate_cart_ids TEXT NOT NULL,
+    held_cart_ids      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rescans (
+    rescan_id               TEXT PRIMARY KEY,
+    batch_id                TEXT NOT NULL,
+    recovery_id             TEXT NOT NULL REFERENCES recoveries(recovery_id) ON DELETE CASCADE,
+    version                 INTEGER NOT NULL,
+    status                  TEXT NOT NULL,
+    submitted_at            TEXT NOT NULL,
+    pairs_json              TEXT NOT NULL,
+    reject_reason           TEXT,
+    feasible_loading_count  INTEGER,
+    UNIQUE (recovery_id, version)
+);
+
 CREATE INDEX IF NOT EXISTS idx_batches_created ON batches(created_at);
 CREATE INDEX IF NOT EXISTS idx_plans_batch ON plans(batch_id);
+CREATE INDEX IF NOT EXISTS idx_recoveries_batch ON recoveries(batch_id);
+CREATE INDEX IF NOT EXISTS idx_rescans_recovery ON rescans(recovery_id);
 """
 
 _WRITE_LOCK = threading.RLock()
@@ -272,7 +298,7 @@ def _batch_payload(conn: sqlite3.Connection, batch_id: str) -> dict[str, Any]:
         "ORDER BY rowid DESC LIMIT 1",
         (batch_id,),
     ).fetchone()
-    return {
+    payload = {
         "batch_id": row["batch_id"],
         "created_at": row["created_at"],
         "relabel_count": row["relabel_count"],
@@ -283,6 +309,15 @@ def _batch_payload(conn: sqlite3.Connection, batch_id: str) -> dict[str, Any]:
         "current_worst_case_misdelivered": current_worst,
         "latest_plan_digest": latest_plan["plan_digest"] if latest_plan else None,
     }
+    recovery = _fetch_active_recovery(conn, batch_id)
+    if recovery is not None:
+        payload["active_recovery"] = {
+            "recovery_id": recovery["recovery_id"],
+            "target_bag_id": recovery["target_bag_id"],
+            "status": recovery["status"],
+            "held_cart_ids": json.loads(recovery["held_cart_ids"]),
+        }
+    return payload
 
 
 def _loading_entries(
@@ -444,6 +479,25 @@ def record_departure(
                 f"cart {cart_id!r} currently carries label {row['label']!r}, "
                 f"not the reported {observed_label!r}",
                 {"cart_id": cart_id, "current_label": row["label"]},
+            )
+        held = _held_carts(conn, batch_id)
+        if cart_id in held:
+            recovery = conn.execute(
+                "SELECT * FROM recoveries WHERE batch_id = ? AND status = 'active'",
+                (batch_id,),
+            ).fetchone()
+            raise DomainError(
+                409,
+                "cart_held",
+                f"cart {cart_id!r} is held for recovery of bag "
+                f"{recovery['target_bag_id']!r} and cannot depart yet; "
+                "cancel the recovery or submit an accepted rescan that "
+                "excludes this cart",
+                {
+                    "cart_id": cart_id,
+                    "recovery_id": recovery["recovery_id"],
+                    "target_bag_id": recovery["target_bag_id"],
+                },
             )
         if not row["departed"]:
             departed_at = utc_now()
@@ -758,3 +812,408 @@ def confirm_plan(path: str, batch_id: str, payload: ConfirmIn) -> dict[str, Any]
             ],
             "loading": _loading_entries(model, plan.labels, plan.loading),
         }
+
+
+# =============================================================== recovery
+#
+# Ground staff designate one missed bag for recovery.  The service computes
+# which carts may physically carry that bag and *holds* (stops) the candidate
+# carts that have not departed yet.  Rescans submit a complete verified
+# bag/cart pairing table; a rescan is accepted only when it can be completed
+# into a loading matching every reported loaded count using each bag's
+# original candidate carts.  An accepted rescan replaces the previous table
+# and synchronizes the hold list.  A rejected rescan changes nothing: the
+# previous table and the previous hold scope stay in force.  Already departed
+# candidate carts cannot be held; they are traced through their actual
+# departure line instead.
+
+
+def _fetch_active_recovery(
+    conn: sqlite3.Connection, batch_id: str
+) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM recoveries WHERE batch_id = ? AND status = 'active'",
+        (batch_id,),
+    ).fetchone()
+
+
+def _fetch_recovery_or_404(
+    conn: sqlite3.Connection, batch_id: str
+) -> sqlite3.Row:
+    recovery = _fetch_active_recovery(conn, batch_id)
+    if recovery is None:
+        raise DomainError(
+            404,
+            "recovery_not_found",
+            f"batch {batch_id!r} has no active recovery",
+        )
+    return recovery
+
+
+def _held_carts(conn: sqlite3.Connection, batch_id: str) -> set[str]:
+    recovery = _fetch_active_recovery(conn, batch_id)
+    if recovery is None:
+        return set()
+    return set(json.loads(recovery["held_cart_ids"]))
+
+
+def _active_rescan_pairs(
+    conn: sqlite3.Connection, recovery_id: str
+) -> dict[str, str]:
+    row = conn.execute(
+        "SELECT pairs_json FROM rescans WHERE recovery_id = ? AND status = 'active' "
+        "ORDER BY version DESC LIMIT 1",
+        (recovery_id,),
+    ).fetchone()
+    if row is None:
+        return {}
+    return {pair["bag_id"]: pair["cart_id"] for pair in json.loads(row["pairs_json"])}
+
+
+def _next_rescan_version(conn: sqlite3.Connection, recovery_id: str) -> int:
+    row = conn.execute(
+        "SELECT COALESCE(MAX(version), 0) AS max_version FROM rescans "
+        "WHERE recovery_id = ?",
+        (recovery_id,),
+    ).fetchone()
+    return int(row["max_version"]) + 1
+
+
+def _insert_rejected_rescan(
+    conn: sqlite3.Connection,
+    batch_id: str,
+    recovery_id: str,
+    pairs: list[dict[str, str]],
+    reason: str,
+) -> None:
+    """Record a rejected rescan inside the caller's open transaction.
+
+    Only the new ``rescans`` row is written; the active recovery row and its
+    hold scope are untouched, so after commit the previous table and holds
+    remain in force while the rejection stays auditable.
+    """
+
+    submitted_at = utc_now()
+    version = _next_rescan_version(conn, recovery_id)
+    rescan_id = uuid.uuid4().hex
+    conn.execute(
+        "INSERT INTO rescans (rescan_id, batch_id, recovery_id, version, "
+        "status, submitted_at, pairs_json, reject_reason) "
+        "VALUES (?, ?, ?, ?, 'rejected', ?, ?, ?)",
+        (
+            rescan_id,
+            batch_id,
+            recovery_id,
+            version,
+            submitted_at,
+            json.dumps(pairs, ensure_ascii=False),
+            reason,
+        ),
+    )
+
+
+def start_recovery(path: str, batch_id: str, bag_id: str) -> dict[str, Any]:
+    with _transaction(path) as conn:
+        _fetch_batch(conn, batch_id)
+        bag_row = conn.execute(
+            "SELECT 1 FROM bags WHERE batch_id = ? AND bag_id = ?",
+            (batch_id, bag_id),
+        ).fetchone()
+        if bag_row is None:
+            raise DomainError(
+                404,
+                "bag_not_found",
+                f"bag {bag_id!r} is not part of batch {batch_id!r}",
+            )
+        if _fetch_active_recovery(conn, batch_id) is not None:
+            raise DomainError(
+                409,
+                "recovery_already_active",
+                "this batch already has an active recovery; cancel it first",
+            )
+
+        model = _build_model(conn, batch_id)
+        try:
+            analysis = model.analyze_recovery(bag_id)
+        except PlanningError as exc:  # defensive: original batch was validated
+            raise DomainError(409, exc.code, str(exc)) from exc
+
+        candidate_ids = [
+            model.carts[index].cart_id for index in analysis.candidate_cart_indexes
+        ]
+        departed_ids = {
+            cart.cart_id for cart in model.carts if cart.departed
+        }
+        held_ids = [cart_id for cart_id in candidate_ids if cart_id not in departed_ids]
+
+        recovery_id = uuid.uuid4().hex
+        created_at = utc_now()
+        conn.execute(
+            "INSERT INTO recoveries (recovery_id, batch_id, target_bag_id, status, "
+            "created_at, candidate_cart_ids, held_cart_ids) "
+            "VALUES (?, ?, ?, 'active', ?, ?, ?)",
+            (
+                recovery_id,
+                batch_id,
+                bag_id,
+                created_at,
+                json.dumps(candidate_ids, ensure_ascii=False),
+                json.dumps(held_ids, ensure_ascii=False),
+            ),
+        )
+        return _recovery_payload(conn, recovery_id)
+
+
+def submit_rescan(
+    path: str, batch_id: str, pairs: list[dict[str, str]]
+) -> dict[str, Any]:
+    bag_ids = [pair["bag_id"] for pair in pairs]
+    if len(bag_ids) != len(set(bag_ids)):
+        raise DomainError(
+            422,
+            "duplicate_rescan_bag",
+            "each bag may appear at most once in the rescan table",
+        )
+
+    pending_error: DomainError | None = None
+    result: dict[str, Any] | None = None
+    with _transaction(path) as conn:
+        _fetch_batch(conn, batch_id)
+        recovery = _fetch_recovery_or_404(conn, batch_id)
+        recovery_id = recovery["recovery_id"]
+        known_bags = {
+            row["bag_id"]
+            for row in conn.execute(
+                "SELECT bag_id FROM bags WHERE batch_id = ?", (batch_id,)
+            )
+        }
+        known_carts = {
+            row["cart_id"]
+            for row in conn.execute(
+                "SELECT cart_id FROM carts WHERE batch_id = ?", (batch_id,)
+            )
+        }
+        unknown_bags = sorted(set(bag_ids) - known_bags)
+        if unknown_bags:
+            raise DomainError(
+                422,
+                "unknown_bag",
+                f"rescan lists bags not in this batch: {unknown_bags}",
+                {"bag_ids": unknown_bags},
+            )
+        unknown_carts = sorted(
+            {pair["cart_id"] for pair in pairs} - known_carts
+        )
+        if unknown_carts:
+            raise DomainError(
+                422,
+                "unknown_cart",
+                f"rescan lists carts not in this batch: {unknown_carts}",
+                {"cart_ids": unknown_carts},
+            )
+
+        model = _build_model(conn, batch_id)
+        pairs_map = {pair["bag_id"]: pair["cart_id"] for pair in pairs}
+        if set(bag_ids) != known_bags:
+            reason = "rescan_incomplete"
+            _insert_rejected_rescan(conn, batch_id, recovery_id, pairs, reason)
+            pending_error = DomainError(
+                409,
+                reason,
+                "the rescan must be a complete table covering every bag of "
+                "the batch; the previous rescan table and hold scope remain "
+                "in force",
+                {
+                    "missing_bag_ids": sorted(known_bags - set(bag_ids)),
+                    "extra_bag_ids": sorted(set(bag_ids) - known_bags),
+                },
+            )
+        else:
+            try:
+                analysis = model.analyze_recovery(
+                    recovery["target_bag_id"], pairs_map
+                )
+            except PlanningError as exc:
+                _insert_rejected_rescan(
+                    conn, batch_id, recovery_id, pairs, exc.code
+                )
+                pending_error = DomainError(
+                    409,
+                    exc.code,
+                    f"rescan rejected: {exc}; the previous rescan table and "
+                    "hold scope remain in force",
+                )
+
+        if pending_error is not None:
+            # Leaving the block normally commits just the audit row; nothing
+            # else changes, so the previous table and hold scope stay in force.
+            pass
+        else:
+            # Accepted rescan: supersede the previous active table and
+            # recompute the hold scope in the same transaction.
+            conn.execute(
+                "UPDATE rescans SET status = 'superseded' WHERE recovery_id = ? "
+                "AND status = 'active'",
+                (recovery_id,),
+            )
+            candidate_ids = [
+                model.carts[index].cart_id
+                for index in analysis.candidate_cart_indexes
+            ]
+            departed_ids = {cart.cart_id for cart in model.carts if cart.departed}
+            held_ids = [
+                cart_id for cart_id in candidate_ids if cart_id not in departed_ids
+            ]
+
+            rescan_id = uuid.uuid4().hex
+            submitted_at = utc_now()
+            version = _next_rescan_version(conn, recovery_id)
+            conn.execute(
+                "INSERT INTO rescans (rescan_id, batch_id, recovery_id, version, "
+                "status, submitted_at, pairs_json, feasible_loading_count) "
+                "VALUES (?, ?, ?, ?, 'active', ?, ?, ?)",
+                (
+                    rescan_id,
+                    batch_id,
+                    recovery_id,
+                    version,
+                    submitted_at,
+                    json.dumps(pairs, ensure_ascii=False),
+                    analysis.feasible_loading_count,
+                ),
+            )
+            conn.execute(
+                "UPDATE recoveries SET candidate_cart_ids = ?, held_cart_ids = ? "
+                "WHERE recovery_id = ?",
+                (
+                    json.dumps(candidate_ids, ensure_ascii=False),
+                    json.dumps(held_ids, ensure_ascii=False),
+                    recovery_id,
+                ),
+            )
+            result = _recovery_payload(conn, recovery_id)
+
+    if pending_error is not None:
+        raise pending_error
+    assert result is not None
+    return result
+
+
+def cancel_recovery(path: str, batch_id: str) -> dict[str, Any]:
+    with _transaction(path) as conn:
+        _fetch_batch(conn, batch_id)
+        recovery = _fetch_recovery_or_404(conn, batch_id)
+        recovery_id = recovery["recovery_id"]
+        released = json.loads(recovery["held_cart_ids"])
+        canceled_at = utc_now()
+        conn.execute(
+            "UPDATE recoveries SET status = 'canceled', canceled_at = ? "
+            "WHERE recovery_id = ?",
+            (canceled_at, recovery_id),
+        )
+        conn.execute(
+            "UPDATE rescans SET status = CASE status WHEN 'active' THEN 'superseded' "
+            "ELSE status END WHERE recovery_id = ?",
+            (recovery_id,),
+        )
+        return {
+            "recovery_id": recovery_id,
+            "batch_id": batch_id,
+            "status": "canceled",
+            "canceled_at": canceled_at,
+            "released_cart_ids": released,
+        }
+
+
+def get_recovery(path: str, batch_id: str) -> dict[str, Any]:
+    with _transaction(path) as conn:
+        _fetch_batch(conn, batch_id)
+        recovery = _fetch_recovery_or_404(conn, batch_id)
+        return _recovery_payload(conn, recovery["recovery_id"])
+
+
+def _recovery_payload(
+    conn: sqlite3.Connection, recovery_id: str
+) -> dict[str, Any]:
+    recovery = conn.execute(
+        "SELECT * FROM recoveries WHERE recovery_id = ?", (recovery_id,)
+    ).fetchone()
+    if recovery is None:  # pragma: no cover - defensive
+        raise DomainError(404, "recovery_not_found", "recovery does not exist")
+
+    active_rescan = conn.execute(
+        "SELECT * FROM rescans WHERE recovery_id = ? AND status = 'active' "
+        "ORDER BY version DESC LIMIT 1",
+        (recovery_id,),
+    ).fetchone()
+    version_rows = conn.execute(
+        "SELECT rescan_id FROM rescans WHERE recovery_id = ? ORDER BY version",
+        (recovery_id,),
+    ).fetchall()
+    rejected = conn.execute(
+        "SELECT * FROM rescans WHERE recovery_id = ? AND status = 'rejected' "
+        "ORDER BY version DESC LIMIT 1",
+        (recovery_id,),
+    ).fetchone()
+
+    pairs: list[dict[str, str]] = []
+    if active_rescan is not None:
+        pairs = [
+            {"bag_id": pair["bag_id"], "cart_id": pair["cart_id"]}
+            for pair in json.loads(active_rescan["pairs_json"])
+        ]
+
+    candidate_ids = json.loads(recovery["candidate_cart_ids"])
+    held_ids = set(json.loads(recovery["held_cart_ids"]))
+    cart_rows = {
+        row["cart_id"]: row
+        for row in conn.execute(
+            "SELECT * FROM carts WHERE batch_id = ?", (recovery["batch_id"],)
+        )
+    }
+    candidate_carts: list[dict[str, Any]] = []
+    for cart_id in candidate_ids:
+        row = cart_rows[cart_id]
+        departed = bool(row["departed"])
+        candidate_carts.append(
+            {
+                "cart_id": cart_id,
+                "label": row["label"],
+                "departed": departed,
+                "departed_at": row["departed_at"],
+                "held": cart_id in held_ids,
+                # Departed candidate carts are traced via the line label that
+                # was locked in at departure time.
+                "actual_line": row["label"] if departed else None,
+            }
+        )
+
+    return {
+        "recovery_id": recovery_id,
+        "batch_id": recovery["batch_id"],
+        "target_bag_id": recovery["target_bag_id"],
+        "status": recovery["status"],
+        "created_at": recovery["created_at"],
+        "canceled_at": recovery["canceled_at"],
+        "active_rescan_id": active_rescan["rescan_id"] if active_rescan else None,
+        "rescan_versions": [row["rescan_id"] for row in version_rows],
+        "rescan_pairs": pairs,
+        "feasible_loading_count": (
+            active_rescan["feasible_loading_count"]
+            if active_rescan is not None
+            else None
+        ),
+        "candidate_carts": candidate_carts,
+        "held_cart_ids": [
+            cart_id for cart_id in candidate_ids if cart_id in held_ids
+        ],
+        "last_rejected_rescan": (
+            None
+            if rejected is None
+            else {
+                "rescan_id": rejected["rescan_id"],
+                "submitted_at": rejected["submitted_at"],
+                "reason": rejected["reject_reason"],
+            }
+        ),
+    }

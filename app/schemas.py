@@ -88,6 +88,27 @@ class ConfirmIn(BaseModel):
         return self
 
 
+# ------------------------------------------------------------- recovery input
+
+
+class RecoveryIn(BaseModel):
+    bag_id: str = Field(..., min_length=1, max_length=64, description="待追回的漏扫行李号")
+
+
+class RescanPairIn(BaseModel):
+    bag_id: str = Field(..., min_length=1, max_length=64, description="已核实的行李号")
+    cart_id: str = Field(..., min_length=1, max_length=64, description="该车号实际装此件")
+
+
+class RescanIn(BaseModel):
+    pairs: list[RescanPairIn] = Field(
+        ...,
+        min_length=1,
+        max_length=10,
+        description="整份已核实的行李号—车号配对表；提交后更正前一份",
+    )
+
+
 # -------------------------------------------------------------------- output
 
 
@@ -115,6 +136,7 @@ class BatchOut(BaseModel):
     feasible_loading_count: int
     current_worst_case_misdelivered: int
     latest_plan_digest: str | None = None
+    active_recovery: "ActiveRecoveryOut | None" = None
 
 
 class DepartureOut(BaseModel):
@@ -175,3 +197,63 @@ class ConfirmOut(BaseModel):
 
 class HealthOut(BaseModel):
     status: str
+
+
+# ------------------------------------------------------------ recovery output
+
+
+class ActiveRecoveryOut(BaseModel):
+    recovery_id: str
+    target_bag_id: str
+    status: str
+    held_cart_ids: list[str]
+
+
+class RescanPairOut(BaseModel):
+    bag_id: str
+    cart_id: str
+
+
+class CandidateCartOut(BaseModel):
+    cart_id: str
+    label: str
+    departed: bool
+    departed_at: str | None
+    held: bool
+    actual_line: str | None = Field(
+        None, description="已发车候选车的实发线路（即发车时锁定的标签）；未发车为 null"
+    )
+
+
+class RejectedRescanOut(BaseModel):
+    rescan_id: str
+    submitted_at: str
+    reason: str
+
+
+class RecoveryOut(BaseModel):
+    recovery_id: str
+    batch_id: str
+    target_bag_id: str
+    status: str
+    created_at: str
+    canceled_at: str | None
+    active_rescan_id: str | None
+    rescan_versions: list[str]
+    rescan_pairs: list[RescanPairOut]
+    feasible_loading_count: int | None
+    candidate_carts: list[CandidateCartOut]
+    held_cart_ids: list[str]
+    last_rejected_rescan: RejectedRescanOut | None = None
+
+
+class RecoveryCancelOut(BaseModel):
+    recovery_id: str
+    batch_id: str
+    status: str
+    canceled_at: str
+    released_cart_ids: list[str]
+
+
+# BatchOut references ActiveRecoveryOut, which is declared below.
+BatchOut.model_rebuild()
